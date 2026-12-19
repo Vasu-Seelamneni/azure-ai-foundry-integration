@@ -422,6 +422,8 @@ The default `FRAUD_PROVIDER=mock` needs no internet and no keys. To switch to Az
 3. Set `FRAUD_PROVIDER=azure_openai`.
 4. Restart **fraud-service** only.
 
+Full step-by-step instructions, tests and an explanation of the model's role are in **section 13**.
+
 The AI only receives synthetic, derived transaction features. It can only **raise** risk, never lower it.
 
 ---
@@ -887,3 +889,330 @@ Useful switches: `start-all.ps1 -Rebuild` (forces `mvn package`), `-Background` 
 > - In GalaxyHub, `-Force` empties `PAYFLOW_SECRET_KEY` and `PAYFLOW_WEBHOOK_SECRET`.
 >
 > Only use `-Force` when you really mean to start over.
+
+---
+
+## 13. Add Azure OpenAI to PayFlow fraud detection
+
+Until now fraud-service has run with `FRAUD_PROVIDER=mock`, a deterministic stand-in for an AI model that
+needs no internet. This section connects a **real model on Azure OpenAI**, tests it, and explains what the
+model does and does not do in a payment.
+
+Do this **after** sections 1 to 8 work with `mock`. Then any new problem is caused by the AI step alone.
+
+### 13.1 What the model does in a payment (read this first)
+
+The AI is one **advisor** inside fraud-service. It is not the decision maker. Every payment confirmed on the
+hosted checkout goes through this chain:
+
+```
+Customer clicks Pay on checkout (payflow-web 3100)
+        |
+        v
+payment-service (8102): payment -> PROCESSING
+        |  POST /internal/v1/assessments  (amount, method, 5 behaviour counters; waits up to FRAUD_TIMEOUT_SECONDS=10)
+        v
+fraud-service (8105)
+  1. Rules         risk_scoring.py   deterministic points, e.g. HIGH_AMOUNT +40, hard limits
+  2. AI model      providers/        Azure OpenAI returns risk_score 0-100 + reason codes + explanation
+  3. Combine       risk_scoring.py   final_score = max(rules_score, ai_score)   <- AI can only RAISE risk
+  4. Decide        policy.py         ALLOW / REVIEW / BLOCK (the ONLY place a decision is made)
+  5. Save          fraud.assessments table (provider, model, prompt_version, ai_status, latency)
+        |
+        v
+payment-service applies the decision
+  ALLOW  -> payment SUCCEEDED, ledger credits MERCHANT_AVAILABLE
+  REVIEW -> payment SUCCEEDED, but funds go to MERCHANT_HELD until an admin approves or rejects
+  BLOCK  -> payment FAILED with failure_code FRAUD_BLOCKED (the customer sees "Payment failed")
+```
+
+**The decision table** (`app/services/policy.py`, first match wins):
+
+| # | Condition | Decision |
+|---|---|---|
+| 1 | a hard-limit rule fired (amount > ₹5,00,000, 6+ attempts in an hour, 5+ failures in 24h) | BLOCK |
+| 2 | final_score ≥ 90 **and** rules_score ≥ 75 | BLOCK |
+| 3 | final_score ≥ 40 | REVIEW |
+| 4 | otherwise | ALLOW |
+
+Risk level shown in the UI: below 40 is LOW, 40 to 74 is MEDIUM, 75 or more is HIGH.
+
+**What the model is allowed to change:**
+
+| The model CAN | The model CANNOT |
+|---|---|
+| raise a low rules score so the payment goes to **REVIEW** (a human looks at it) | lower the score: `max()` ignores a lower AI score |
+| add reason codes such as `AI_AMOUNT_ANOMALY`, `AI_RAPID_CHECKOUT` | BLOCK a payment on its own (rule 2 also needs rules_score ≥ 75) |
+| write a short explanation that admins read in the review queue | see who the customer is (see below) |
+| | stop payments when it is down: the policy continues without it |
+
+**What the model sees.** It sees only derived numbers, built in `fraud_engine.build_ai_features()`:
+`amount_inr`, `currency`, `payment_method`, `hour_bucket_ist` (for example `evening_17_24`), the five counters
+`customer_attempts_last_hour`, `customer_failed_last_24h`, `customer_successful_count`,
+`customer_avg_amount_inr` and `minutes_since_payment_created`, plus `rule_hits` and `rules_score`.
+
+**What it never sees:** payment, merchant or customer ids, names, emails, phone numbers, addresses, card numbers,
+UPI ids or keys. The prompt version is `fraud-v1` (`providers/base.py`). The model must answer in a fixed JSON
+schema (structured outputs), so free text can't break the code.
+
+**When the AI fails** (timeout, wrong key, no quota), the assessment is saved with `ai_status` `TIMEOUT` or `ERROR`
+and the extra reason `AI_UNAVAILABLE`. The rules and the policy still decide, and any amount above ₹2,00,000
+becomes at least REVIEW. The payment is never silently allowed just because the analysis failed. If
+**fraud-service itself** is down, payment-service records REVIEW with `FRAUD_SERVICE_UNAVAILABLE` and the funds
+are held.
+
+**Why this design** (worth discussing in class): models are probabilistic and can be wrong, slow or
+unavailable. The money-moving decision therefore stays in deterministic, unit-tested code. The model adds a
+second opinion that can only make PayFlow more careful, and a human approves anything the model flags.
+
+### 13.2 Prerequisites
+
+- An Azure subscription where you can create an **Azure OpenAI** resource (Contributor on a resource group).
+- Azure CLI: `winget install -e --id Microsoft.AzureCLI`, then open a new terminal and run `az login`.
+- The stack running with `mock` (sections 1 to 8 done).
+
+### 13.3 Create the Azure OpenAI resource and a model deployment
+
+These are the same commands as `payflow\README.md` section 12. A **deployment** is your named instance of a
+model, and PayFlow calls it by that name.
+
+```powershell
+az login
+$rg   = "rg-payflow-ai-dev"
+$loc  = "eastus2"
+$name = "payflow-aoai-$(Get-Random -Minimum 10000 -Maximum 99999)"   # must be globally unique
+
+az group create -n $rg -l $loc -o none
+az cognitiveservices account create -n $name -g $rg -l $loc --kind OpenAI --sku S0 --custom-domain $name --yes -o none
+az cognitiveservices account deployment create -n $name -g $rg --deployment-name fraud-gpt-5-4-mini --model-name gpt-5.4-mini --model-version 2026-03-17 --model-format OpenAI --sku-name GlobalStandard --sku-capacity 20 -o none
+
+az cognitiveservices account deployment list -n $name -g $rg --query "[].{name:name, model:properties.model.name, state:properties.provisioningState}" -o table
+```
+
+The last command should show `fraud-gpt-5-4-mini` as `Succeeded`.
+
+- **Paste each command as one line.** Long commands split with a backtick (`` ` ``) often break when pasted.
+  The command then gets cut short and `az` reports
+  `the following arguments are required: --model-format, --model-name, --model-version`.
+- **New window?** `$name` and `$rg` exist only in the window where you set them. If you open another window,
+  set them again, using the real resource name from `az cognitiveservices account list -g rg-payflow-ai-dev -o table`.
+
+- If the model or version isn't offered in your region or subscription, list what is available with
+  `az cognitiveservices account list-models -n $name -g $rg -o table`. Use a chat model that supports
+  **structured outputs**, and change `--model-name` / `--model-version` to match.
+- **Portal alternative:** create an *Azure OpenAI* resource, open it in **Azure AI Foundry**, and use
+  *Deployments → Deploy model*. Note the deployment name, the endpoint and Key 1.
+
+### 13.4 Keep the three values outside the repositories
+
+PayFlow needs **endpoint**, **key** and **deployment name**. Keep them in a file **outside both repos**, so
+they can never be committed:
+
+```powershell
+$secrets = "C:\Projects\july\.secrets"          # outside payflow\ and galaxyhub\
+New-Item -ItemType Directory -Force $secrets | Out-Null
+$key = az cognitiveservices account keys list -n $name -g $rg --query key1 -o tsv
+$lines = @(
+  "AZURE_OPENAI_ENDPOINT=https://$name.openai.azure.com/",
+  "AZURE_OPENAI_API_KEY=$key",
+  "AZURE_OPENAI_DEPLOYMENT=fraud-gpt-5-4-mini"
+)
+[System.IO.File]::WriteAllLines("$secrets\azure-openai.env", $lines, (New-Object System.Text.UTF8Encoding($false)))
+Remove-Variable key, lines
+```
+
+If your instructor already gave you `azure-openai.env`, skip 13.3 and 13.4 and just put the file there.
+
+### 13.5 Connect PayFlow to Azure OpenAI
+
+Copy the three values into `payflow\.env` and set `FRAUD_PROVIDER=azure_openai`. This changes **only those four
+lines** and prints nothing secret.
+
+> **Do not** use `init-env.ps1 -Force` for this. It regenerates every PayFlow secret, which breaks logins, API
+> keys and the GalaxyHub onboarding from section 7.
+
+```powershell
+$secretsFile = "C:\Projects\july\.secrets\azure-openai.env"
+$envPath     = "$env:STACK_ROOT\payflow\.env"
+if (-not (Test-Path $secretsFile)) { throw "not found: $secretsFile" }
+if (-not (Test-Path $envPath))     { throw "not found: $envPath - is STACK_ROOT set?" }
+
+$ai = @{}
+Get-Content $secretsFile | Where-Object { $_ -match '^\s*AZURE_OPENAI_[A-Z_]+=' } |
+  ForEach-Object { $k, $v = $_ -split '=', 2; $ai[$k.Trim()] = $v.Trim() }
+foreach ($k in "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT") {
+  if (-not $ai[$k]) { throw "$k is missing or empty in $secretsFile - nothing written" } }
+$ai["FRAUD_PROVIDER"] = "azure_openai"
+
+$lines = Get-Content $envPath | ForEach-Object {
+  $k = ($_ -split '=', 2)[0]
+  if ($ai.ContainsKey($k)) { "$k=$($ai[$k])" } else { $_ } }
+[System.IO.File]::WriteAllLines($envPath, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+Remove-Variable ai, lines
+
+# check without printing values
+Get-Content $envPath | Where-Object { $_ -match '^(FRAUD_PROVIDER|AZURE_OPENAI_|AI_TIMEOUT)' } |
+  ForEach-Object { $k, $v = $_ -split '=', 2; if ($k -eq "FRAUD_PROVIDER") { $_ } else { "$k (length $($v.Length))" } }
+```
+
+Expected: `FRAUD_PROVIDER=azure_openai`, and all three `AZURE_OPENAI_*` lines with a length greater than 0.
+
+Settings involved (`fraud-service\app\config\settings.py`):
+
+| Key | Value | Meaning |
+|---|---|---|
+| `FRAUD_PROVIDER` | `azure_openai` | which provider class `providers/factory.py` builds (`rules`, `mock`, `openai`, `azure_openai`) |
+| `AZURE_OPENAI_ENDPOINT` | `https://<name>.openai.azure.com/` | the code calls `<endpoint>/openai/v1/` with the official `openai` SDK |
+| `AZURE_OPENAI_API_KEY` | Key 1 | sent as the API key. Never print or commit it |
+| `AZURE_OPENAI_DEPLOYMENT` | `fraud-gpt-5-4-mini` | used as the `model` name in the call |
+| `AI_TIMEOUT_SECONDS` | `5` (from `.env`) | per-request timeout of the AI call. The SDK retries once |
+
+### 13.6 Restart fraud-service only
+
+fraud-service reads `.env` only at startup, and no other service needs a restart. In **window 3**, press
+**Ctrl+C**, then run:
+
+```powershell
+cd $env:STACK_ROOT\payflow\fraud-service
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8105
+```
+
+The log must show **`fraud-service started provider=azure_openai`**. If it still says `mock`, the `.env` edit
+didn't happen. Check 13.5.
+
+### 13.7 Test it
+
+Work through these levels in order. Each level checks one more layer.
+
+#### Level 1: the model answers (direct smoke test, no payment)
+
+`scripts\ai_smoke_test.py` sends **one synthetic, high-risk feature set** straight to the provider and prints
+only the structured result. It never prints keys or endpoints.
+
+```powershell
+cd $env:STACK_ROOT\payflow\fraud-service
+.\.venv\Scripts\python.exe scripts\ai_smoke_test.py
+```
+
+You'll see something like this (the score and wording vary from run to run, because the model isn't deterministic):
+
+```json
+{
+  "provider": "azure_openai",
+  "model": "<deployment/model name>",
+  "status": "OK",
+  "risk_score": 90,
+  "reason_codes": ["AI_AMOUNT_ANOMALY", "AI_HIGH_VELOCITY", "..."],
+  "explanation": "...",
+  "latency_ms": 1800
+}
+```
+
+`status: OK` means the endpoint, key, deployment and structured output all work. The exit code is 0 on OK and
+1 otherwise. `SKIPPED` means the `AZURE_OPENAI_*` values weren't found in `payflow\.env`.
+
+#### Level 2: the provider code (automated tests, offline)
+
+The unit tests use a **fake** OpenAI client, so they need no key and cost nothing. They prove the Azure URL,
+the use of the deployment as the model name, score clamping, and that timeouts or errors become `TIMEOUT` /
+`ERROR` without crashing.
+
+```powershell
+cd $env:STACK_ROOT\payflow\fraud-service
+.\.venv\Scripts\python.exe -m pytest tests\test_providers.py tests\test_rules_scoring_policy.py -q
+```
+
+#### Level 3: real payments through GalaxyHub (end to end)
+
+Use a **new GalaxyHub customer** for a clean result. The counters are per customer, and
+`NEW_CUSTOMER_HIGH_VALUE` only applies before the first successful payment. Pay with UPI `success@payflow`
+unless the row says otherwise.
+
+| # | What to buy | Amount | Rules (points) | Expected result |
+|---|---|---|---|---|
+| A | 1 × Galaxy S25 FE 128GB | ₹59,999 | none (0) | usually **ALLOW**, LOW. The AI score is normally low. If the model scores it 40 or more, it goes to REVIEW: the AI raising risk |
+| B | 1 × Galaxy S26 Ultra 1TB | ₹1,59,999 | NEW_CUSTOMER_HIGH_VALUE (15) | rules alone say **ALLOW**. **Compare with `mock`**: mock gives 20 (ALLOW), while a real model may score it higher and send it to **REVIEW** |
+| C | 1 × Galaxy Z Fold7 1TB | ₹2,10,999 | HIGH_AMOUNT 40 + NEW_CUSTOMER_HIGH_VALUE 15 = 55 | **REVIEW** (MEDIUM or HIGH). Payment succeeds, the customer is redirected to "Order confirmed", and the funds are **held** |
+| D | 3 × Galaxy Z Fold7 1TB | ₹6,32,997 | AMOUNT_LIMIT_EXCEEDED (hard limit) | **BLOCK**. Payment FAILED `FRAUD_BLOCKED`, the customer sees "Payment failed". The AI is still asked, but it can't change a hard block |
+| E | any phone; pay **three times** with `failure@payflow` (use **Retry payment** each time), then a fourth time with `success@payflow` | — | on the 4th payment: 3 earlier attempts in the last hour (HIGH_VELOCITY 25) + 3 failures in 24h (REPEATED_FAILURES 25) = 50 | **REVIEW**. With only two failures first, the score is 25 (ALLOW), because the counters exclude the current payment |
+
+Rows A and B depend on the model, so write down what *your* model returned. That is the point of the exercise.
+Rows C, D and E are guaranteed by the rules, whatever the model says. Between 00:00 and 04:59 IST every payment
+also gets `ODD_HOUR` (+10).
+
+**Where to see the result:**
+
+1. **PayFlow admin** (`admin@payflow.local` / `Admin@12345`, http://localhost:3100/login), then **Fraud review**:
+   - **All assessments**: open a row to see `provider = azure_openai`, `model`, `AI status = OK · <ms>`,
+     rules score vs AI score vs final score, reason codes (`AI_...` codes come from the model), and the
+     explanation (rules text plus `AI: ...`).
+   - **Review queue**: rows C and E wait here. **Approve** releases the held funds to the merchant. **Reject**
+     reverses them.
+   - **AI analytics**: the Provider tile shows *Azure openai*, plus average AI latency, AI failures and the top
+     reason codes.
+2. **Merchant dashboard** (the GalaxyHub merchant login), then **Balance**: REVIEW payments appear under
+   **held** until an admin approves them.
+3. **SQL** (read-only, as the fraud role):
+
+   ```powershell
+   $env:PGPASSWORD = "pf_fraud_dev"
+   psql -h localhost -U pf_fraud -d payflow -P pager=off -c "select payment_id, amount/100 as inr, rules_score, ai_score, final_score, decision, provider, ai_status, ai_latency_ms, reason_codes from assessments order by created_at desc limit 10;"
+   $env:PGPASSWORD = "postgres"
+   ```
+
+   Look for `provider = azure_openai`, `ai_status = OK`, an `ai_score` value, and `final_score = max(rules_score, ai_score)`.
+4. **API** (admin token through the gateway):
+
+   ```powershell
+   $jwt = (Invoke-RestMethod -Method POST http://localhost:8100/api/v1/auth/login -ContentType application/json `
+           -Body (@{ email = "admin@payflow.local"; password = "Admin@12345" } | ConvertTo-Json)).access_token
+   Invoke-RestMethod http://localhost:8100/api/v1/admin/fraud/stats -Headers @{ Authorization = "Bearer $jwt" } |
+     Select-Object provider_configured, total, by_decision, by_provider, ai_failures, avg_ai_latency_ms, pending_reviews
+   ```
+
+#### Level 4: the fail-safes (what happens when the AI breaks)
+
+These two tests show the most important property of the design.
+
+1. **Wrong key.** In `payflow\.env`, change one character of `AZURE_OPENAI_API_KEY` in an editor, then restart
+   fraud-service (13.6). Buy row A again with a new customer. Expected: the payment **still succeeds** with
+   `ai_status = ERROR`, the reason `AI_UNAVAILABLE`, and an explanation that ends "AI unavailable (error);
+   deterministic policy applied". Repeat with row C: still REVIEW. Then **put the correct key back** and
+   restart fraud-service.
+2. **fraud-service down.** Press Ctrl+C in window 3 and buy any phone. Expected: the payment succeeds, the payment detail
+   (admin **Payments**, or the merchant dashboard) shows fraud decision **REVIEW** with risk level **UNKNOWN**,
+   and the funds are **held** (merchant **Balance**). Internally, payment-service records the reason
+   `FRAUD_SERVICE_UNAVAILABLE`. There is no fraud assessment row and nothing in the review queue, because
+   fraud-service never saw the payment. Start window 3
+   again afterwards.
+
+### 13.8 Switch back to mock
+
+Set `FRAUD_PROVIDER=mock` in `payflow\.env`, then restart fraud-service (13.6). You can leave the
+`AZURE_OPENAI_*` values in place: they are ignored unless the provider is `azure_openai`. Assessments
+already saved keep the provider that made them, so admins can compare `mock` and `azure_openai` side by side.
+
+### 13.9 Cost, security and clean-up
+
+- **Cost:** one chat completion per confirmed payment, roughly a few hundred tokens of input. Output is capped
+  by `AI_MAX_COMPLETION_TOKENS` (default 2000). A classroom demo costs very little, but delete the resource
+  when the course ends.
+- **Security:** the key lives only in `.secrets\azure-openai.env` and the gitignored `payflow\.env`. Never paste it
+  into chat, docs, screenshots or commits. Rotate it in Azure (*Keys and Endpoint → Regenerate*) if it ever
+  leaks, then repeat 13.4 to 13.6. In Stage II, the key moves into **Azure Key Vault**.
+- **Data:** only the derived features from 13.1 leave your machine. Never change the prompt to include
+  customer data.
+- **Clean-up:** `az group delete -n rg-payflow-ai-dev --yes`, then set `FRAUD_PROVIDER=mock` (13.8).
+
+### 13.10 Troubleshooting the AI step
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| log says `provider=mock` after restart | `.env` not changed, or you edited a different copy | rerun 13.5, check `$env:STACK_ROOT`, restart window 3 |
+| smoke test: `AI provider azure_openai failed: NotFoundError` | `AZURE_OPENAI_ENDPOINT` is a full Azure AI Foundry URL such as `https://<name>.services.ai.azure.com/api/projects/<proj>/openai/v1/responses`. The code adds `/openai/v1/` itself, so the path doubles up. (Or the deployment name is wrong) | use only the **resource root**: `https://<name>.openai.azure.com/` (or `https://<name>.cognitiveservices.azure.com/`). Check the deployment name with `az cognitiveservices account deployment list -n <name> -g <rg> -o table` |
+| smoke test prints `SKIPPED` | `AZURE_OPENAI_*` empty in `payflow\.env` | rerun 13.5 |
+| `ai_status = ERROR` on every payment | wrong key, wrong endpoint (must be the `https://<name>.openai.azure.com/` root) or wrong deployment name. The fraud log shows only the error *type*, for example `AuthenticationError` or `NotFoundError` | check the values in the portal (*Keys and Endpoint*, *Deployments*), fix `payflow\.env`, restart |
+| `ai_status = ERROR` with `RateLimitError` in the log | deployment capacity (tokens per minute) too low | raise `--sku-capacity`, or wait a minute |
+| `ai_status = TIMEOUT` | the model answered slower than `AI_TIMEOUT_SECONDS` | raise `AI_TIMEOUT_SECONDS` a little (keep it well below 10, see next row) |
+| payments show `FRAUD_SERVICE_UNAVAILABLE` although fraud-service is running | the AI call plus one SDK retry took longer than payment-service's `FRAUD_TIMEOUT_SECONDS=10` (2 × `AI_TIMEOUT_SECONDS` can reach it) | keep `AI_TIMEOUT_SECONDS` at 4 or less, restart fraud-service |
+| `DeploymentNotFound` / model not available | deployment name typo or region without that model | `az cognitiveservices account deployment list ...` (13.3) |
